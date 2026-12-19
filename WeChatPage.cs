@@ -53,7 +53,10 @@ internal sealed class WeChatPage
         return null;
     }
 
-    public (List<ArticleList.Entry> Entries, int Position) Read()
+    internal sealed record Snapshot(List<ArticleList.Entry> Entries, int Position,
+        Dictionary<int, AutomationElement> FoldControls);
+
+    public Snapshot Read()
     {
         EnsureActive();
         var app = _document.FindFirst(TreeScope.Descendants,
@@ -62,6 +65,7 @@ internal sealed class WeChatPage
             throw new InvalidOperationException("微信没有提供文章列表的无障碍信息。");
 
         var entries = new List<ArticleList.Entry>();
+        var controls = new Dictionary<int, AutomationElement>();
         var position = new HashCode();
         var afterTabs = false;
         _scrollAnchor = null;
@@ -70,22 +74,31 @@ internal sealed class WeChatPage
             var node = item.Cached;
             if (!afterTabs)
             {
-                afterTabs = node.ControlType == ControlType.Hyperlink && node.Name == "视频号";
+                afterTabs = IsArticleNavigation(item);
                 continue;
             }
 
-            if (node.ControlType == ControlType.Text && !string.IsNullOrWhiteSpace(node.Name))
-                entries.Add(new(node.Name.Trim(), []));
-            else if (node.ControlType == ControlType.Group)
+            var index = entries.Count;
+            if ((node.ControlType == ControlType.Text || node.ControlType == ControlType.Hyperlink)
+                && !string.IsNullOrWhiteSpace(node.Name))
+            {
+                var entry = new ArticleList.Entry(node.Name.Trim(), []);
+                if (node.ControlType == ControlType.Hyperlink && entry.FoldCount is null)
+                    continue;
+                entries.Add(entry);
+            }
+            else if (node.ControlType == ControlType.Group || node.ControlType == ControlType.Button)
             {
                 var lines = new List<string>();
-                ReadText(item, lines);
+                ReadCardText(item, lines);
                 if (lines.Count > 0)
                     entries.Add(new("", lines));
                 if (lines.Count >= 2 && !node.BoundingRectangle.IsEmpty)
                     _scrollAnchor ??= item;
             }
 
+            if (entries.Count > index && entries[index].FoldCount is not null)
+                controls.Add(index, item);
             position.Add(node.BoundingRectangle.Y);
         }
 
@@ -93,7 +106,32 @@ internal sealed class WeChatPage
             throw new InvalidOperationException("微信未显示可读取的文章列表，请等页面加载完成后再运行。");
 
         position.Add(entries.Count);
-        return (entries, position.ToHashCode());
+        return new(entries, position.ToHashCode(), controls);
+    }
+
+    public void Expand(Snapshot snapshot, ArticleList.Fold fold)
+    {
+        EnsureActive();
+        var control = snapshot.FoldControls[fold.Index];
+        var label = control.Current.Name.Trim();
+        if (control.Current.ControlType == ControlType.Group && label.Length == 0)
+        {
+            // Older WeChat versions put the label inside an unnamed clickable group.
+            var child = control.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.NameProperty, snapshot.Entries[fold.Index].Text[0]));
+            if (child is null)
+                throw new InvalidOperationException("折叠入口已变化，请重新采集。");
+            label = child.Current.Name.Trim();
+            if (child.TryGetCurrentPattern(InvokePattern.Pattern, out _))
+                control = child;
+        }
+
+        if (ArticleList.ParseFoldCount(label) != fold.Count || !control.Current.IsEnabled ||
+            !control.TryGetCurrentPattern(InvokePattern.Pattern, out var action))
+            throw new InvalidOperationException($"微信无法自动展开「余下 {fold.Count} 篇」，请手动展开后重试。");
+
+        EnsureActive();
+        ((InvokePattern)action).Invoke();
     }
 
     public void ScrollDown()
@@ -184,7 +222,19 @@ internal sealed class WeChatPage
     private static string? Address(AutomationElement document) =>
         document.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) ? ((ValuePattern)pattern).Current.Value : null;
 
-    private static void ReadText(AutomationElement element, List<string> output)
+    private static bool IsArticleNavigation(AutomationElement element)
+    {
+        var node = element.Cached;
+        if (node.ControlType == ControlType.Hyperlink && node.Name is "文章" or "视频号")
+            return true;
+        if (node.ControlType == ControlType.TabItem)
+            return node.Name == "文章";
+
+        return node.ControlType == ControlType.Tab && element.CachedChildren.Cast<AutomationElement>()
+            .Any(tab => tab.Cached.ControlType == ControlType.TabItem && tab.Cached.Name == "文章");
+    }
+
+    private static void ReadCardText(AutomationElement element, List<string> output)
     {
         var node = element.Cached;
         if (node.ControlType == ControlType.Text && !string.IsNullOrWhiteSpace(node.Name))
@@ -193,8 +243,19 @@ internal sealed class WeChatPage
             return;
         }
 
-        foreach (AutomationElement child in element.CachedChildren)
-            ReadText(child, output);
+        var children = element.CachedChildren;
+        if (node.ControlType == ControlType.Button)
+        {
+            var lines = ArticleList.SplitCardLabel(node.Name);
+            if (lines.Count > 1 || children.Count == 0)
+            {
+                output.AddRange(lines);
+                return;
+            }
+        }
+
+        foreach (AutomationElement child in children)
+            ReadCardText(child, output);
     }
 
     [StructLayout(LayoutKind.Sequential)]

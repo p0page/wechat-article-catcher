@@ -5,6 +5,8 @@ using System.Windows.Automation;
 
 internal static class Program
 {
+    private sealed record Expansion(ArticleList.Fold Fold, IReadOnlyList<ArticleList.Entry> Before, long Deadline);
+
     private static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -63,7 +65,7 @@ internal static class Program
 
         var seen = new HashSet<(DateOnly Date, string Title)>();
         var savedCount = 0;
-        var hasFoldedArticles = false;
+        Expansion? expanding = null;
         int? previousPosition = null;
         var unchanged = 0;
         var reason = "手动停止。";
@@ -72,25 +74,55 @@ internal static class Program
         {
             while (!WeChatPage.EscapePressed)
             {
-                var (entries, position) = page.Read();
-                var result = ArticleList.Parse(entries, today, cutoff);
+                var snapshot = page.Read();
+                var position = snapshot.Position;
+                var result = ArticleList.Parse(snapshot.Entries, today, cutoff);
+                if (expanding is not null && !ArticleList.Expanded(expanding.Fold, expanding.Before, snapshot.Entries))
+                {
+                    if (result.StopMessage is not null)
+                    {
+                        reason = result.StopMessage;
+                        break;
+                    }
+                    if (Environment.TickCount64 >= expanding.Deadline)
+                    {
+                        reason = $"未能确认 {expanding.Fold.Date:yyyy-MM-dd} 的「余下 {expanding.Fold.Count} 篇」已全部加载，采集已停止。";
+                        break;
+                    }
+                    if (!Wait(TimeSpan.FromMilliseconds(350)))
+                        break;
+                    continue;
+                }
+                expanding = null;
                 foreach (var article in result.Articles)
                 {
                     if (seen.Add((article.Date, article.Title)))
                         articles.Add(article);
                 }
 
-                hasFoldedArticles |= result.HasFoldedArticles;
                 if (articles.Count != savedCount)
                 {
                     WorkbookExport.Save(path, account, articles);
                     savedCount = articles.Count;
-                    Console.WriteLine($"已保存 {savedCount} 篇，已读到 {result.Oldest:yyyy-MM-dd}。");
+                    Console.WriteLine($"已保存 {savedCount} 篇，已读到 {articles[^1].Date:yyyy-MM-dd}。");
                 }
                 if (result.StopMessage is not null)
                 {
                     reason = result.StopMessage;
                     break;
+                }
+
+                if (result.PendingFold is { } fold)
+                {
+                    if (WeChatPage.EscapePressed)
+                        break;
+                    Console.WriteLine($"正在展开 {fold.Date:yyyy-MM-dd} 的「余下 {fold.Count} 篇」…");
+                    page.Expand(snapshot, fold);
+                    expanding = new(fold, snapshot.Entries, Environment.TickCount64 + 6000);
+                    previousPosition = null;
+                    if (!Wait(TimeSpan.FromMilliseconds(700)))
+                        break;
+                    continue;
                 }
 
                 if (result.Oldest < cutoff)
@@ -129,8 +161,6 @@ internal static class Program
         }
 
         Console.WriteLine($"{reason} 已保存 {savedCount} 篇。");
-        if (hasFoldedArticles)
-            Console.WriteLine("列表含「余下 N 篇」，这些折叠文章未纳入本次结果。");
         return reachedCutoff ? 0 : 2;
     }
 

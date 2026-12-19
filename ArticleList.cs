@@ -4,20 +4,32 @@ using System.Text.RegularExpressions;
 internal static partial class ArticleList
 {
     internal sealed record Article(DateOnly Date, string Title, string Reads, string Likes);
-    internal sealed record Entry(string Label, IReadOnlyList<string> Text);
-    internal sealed record Result(List<Article> Articles, DateOnly? Oldest, bool HasFoldedArticles, string? StopMessage);
+    internal sealed record Entry(string Label, IReadOnlyList<string> Text)
+    {
+        public int? FoldCount { get; } = ParseFoldCount(Text.Count == 1 ? Text[0] : Label);
+    }
+    internal sealed record Fold(int Index, DateOnly Date, int Count);
+    internal sealed record Result(List<Article> Articles, DateOnly? Oldest, Fold? PendingFold, string? StopMessage);
 
-    public static Result Parse(IEnumerable<Entry> entries, DateOnly today, DateOnly cutoff)
+    public static Result Parse(IReadOnlyList<Entry> entries, DateOnly today, DateOnly cutoff)
     {
         var articles = new List<Article>();
         DateOnly? date = null;
         DateOnly? oldest = null;
-        var folded = false;
+        Fold? pending = null;
 
-        foreach (var entry in entries)
+        for (var index = 0; index < entries.Count; index++)
         {
+            var entry = entries[index];
             if (PageStatus().IsMatch(entry.Label))
-                return new(articles, oldest, folded, $"微信显示「{entry.Label}」。");
+                return new(articles, oldest, pending, $"微信显示「{entry.Label}」。");
+
+            if (entry.FoldCount is int count)
+            {
+                if (date is not null)
+                    pending ??= new(index, date.Value, count);
+                continue;
+            }
 
             if (entry.Label.Length > 0)
             {
@@ -25,7 +37,7 @@ internal static partial class ArticleList
                 if (date is null)
                     continue;
                 if (oldest is not null && date > oldest)
-                    return new(articles, oldest, folded, "发布日期顺序发生变化，请检查微信中的文章列表。");
+                    return new(articles, oldest, pending, "发布日期顺序发生变化，请检查微信中的文章列表。");
 
                 oldest = date;
                 if (date < cutoff)
@@ -33,28 +45,67 @@ internal static partial class ArticleList
                 continue;
             }
 
-            if (date is null)
-                continue;
-
-            if (entry.Text.Count == 1 && Folded().IsMatch(entry.Text[0]))
-                folded = true;
-
-            // The accessibility provider exposes each article title and its statistics in the same group.
-            if (entry.Text.Count < 2)
-                continue;
-            var title = entry.Text[0];
-            foreach (var line in entry.Text.Skip(1))
-            {
-                var match = Statistics().Match(line.Normalize(System.Text.NormalizationForm.FormKC));
-                if (!match.Success)
-                    continue;
-
-                articles.Add(new(date.Value, title, match.Groups["reads"].Value, match.Groups["likes"].Value));
-                break;
-            }
+            // Save in list order. Later groups are processed once this fold has been expanded.
+            if (pending is null && date is not null && ReadArticle(entry, date.Value) is { } article)
+                articles.Add(article);
         }
 
-        return new(articles, oldest, folded, null);
+        return new(articles, oldest, pending, null);
+    }
+
+    internal static int? ParseFoldCount(string label)
+    {
+        if (label.Length == 0)
+            return null;
+        var match = Folded().Match(label);
+        return match.Success && int.TryParse(match.Groups[1].Value, out var count) && count > 0 ? count : null;
+    }
+
+    internal static bool Expanded(Fold fold, IReadOnlyList<Entry> before, IReadOnlyList<Entry> after)
+    {
+        // A newly loaded batch elsewhere in the list must not count as an expansion.
+        if (fold.Index == 0 || after.Count - fold.Index < fold.Count)
+            return false;
+        var previous = before[fold.Index - 1];
+        var anchor = after[fold.Index - 1];
+        if (anchor.Label != previous.Label || anchor.Text.FirstOrDefault() != previous.Text.FirstOrDefault())
+            return false;
+
+        for (var offset = 0; offset < fold.Count; offset++)
+        {
+            if (ReadArticle(after[fold.Index + offset], fold.Date) is null)
+                return false;
+        }
+        return true;
+    }
+
+    private static Article? ReadArticle(Entry entry, DateOnly date)
+    {
+        for (var i = 1; i < entry.Text.Count; i++)
+        {
+            var match = Statistics().Match(entry.Text[i].Normalize(System.Text.NormalizationForm.FormKC));
+            if (match.Success)
+                return new(date, entry.Text[0], match.Groups["reads"].Value, match.Groups["likes"].Value);
+        }
+        return null;
+    }
+
+    internal static IReadOnlyList<string> SplitCardLabel(string label)
+    {
+        var text = label.Trim();
+        if (text.Length == 0)
+            return [];
+
+        // Keep any earlier occurrence of 阅读 in the title, and preserve the original title text.
+        var start = text.LastIndexOf("阅读", StringComparison.Ordinal);
+        if (start > 0 && char.IsWhiteSpace(text[start - 1]))
+        {
+            var statistics = text[start..];
+            if (Statistics().IsMatch(statistics.Normalize(System.Text.NormalizationForm.FormKC)))
+                return [text[..start].TrimEnd(), statistics];
+        }
+
+        return [text];
     }
 
     internal static DateOnly? ParseDate(string text, DateOnly today)
@@ -96,7 +147,7 @@ internal static partial class ArticleList
     [GeneratedRegex(@"^阅读\s*(?<reads>[0-9][0-9,]*(?:\.[0-9]+)?(?:万|亿)?\+?)(?=\s|赞|$)(?:\s*赞\s*(?<likes>[0-9][0-9,]*(?:\.[0-9]+)?(?:万|亿)?\+?))?")]
     private static partial Regex Statistics();
 
-    [GeneratedRegex(@"^(?:余下|其余|剩余)\s*\d+\s*篇$")]
+    [GeneratedRegex(@"^(?:余下|其余|剩余)\s*([0-9]+)\s*篇$")]
     private static partial Regex Folded();
 
     [GeneratedRegex(@"访问过于频繁|操作过于频繁|访问受限|请完成验证|安全验证|网络异常|加载失败")]
